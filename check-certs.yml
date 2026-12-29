@@ -1,0 +1,59 @@
+# check-certs.yml: warn before any TLS certificate expires.
+# Checks every HTTPS endpoint in cert_targets, writes
+# homelab_cert_expiry_seconds for Prometheus (alerts at 30 and 7 days) and sends ntfy
+# when anything expires within cert_warn_days. Semaphore: "10. Check certificates" (daily 07:00).
+- name: Check certificate expiry
+  hosts: localhost
+  gather_facts: false
+  vars:
+    cert_warn_days: 30
+  tasks:
+    - name: Read each certificate (no trust check, so self-signed certs work too)
+      ansible.builtin.script: "files/cert_expiry.py {{ cert_targets | join(' ') }}"
+      args:
+        executable: python3
+      register: certs_raw
+      changed_when: false
+
+    - name: Parse
+      ansible.builtin.set_fact:
+        certs: "{{ certs_raw.stdout | from_json }}"
+
+    - name: Show results
+      ansible.builtin.debug:
+        msg: "{% for c in certs %}{{ c.target }} | {{ (c.days_left ~ ' days | ' ~ c.issuer) if c.status == 'ok' else ('ERROR ' ~ c.error) }}\n{% endfor %}"
+
+    - name: Write homelab_certs.prom
+      ansible.builtin.copy:
+        dest: "{{ metrics_dir }}/homelab_certs.prom"
+        mode: "0644"
+        content: |
+          # HELP homelab_cert_expiry_seconds Unix time when the certificate expires (check-certs.yml)
+          # TYPE homelab_cert_expiry_seconds gauge
+          {% for c in certs if c.status == 'ok' %}
+          homelab_cert_expiry_seconds{target="{{ c.target }}",cn="{{ c.subject }}",issuer="{{ c.issuer }}"} {{ c.expires }}
+          {% endfor %}
+          # HELP homelab_cert_check_error 1 if the certificate could not be read
+          # TYPE homelab_cert_check_error gauge
+          {% for c in certs %}
+          homelab_cert_check_error{target="{{ c.target }}"} {{ 0 if c.status == 'ok' else 1 }}
+          {% endfor %}
+          # HELP homelab_cert_check_last_timestamp_seconds When check-certs.yml last ran
+          # TYPE homelab_cert_check_last_timestamp_seconds gauge
+          homelab_cert_check_last_timestamp_seconds {{ lookup('pipe', 'date +%s') }}
+
+    - name: Certificates expiring soon or unreadable
+      ansible.builtin.set_fact:
+        cert_soon: "{{ certs | selectattr('status', 'equalto', 'ok') | selectattr('days_left', 'lt', cert_warn_days | float) | list }}"
+        cert_err: "{{ certs | selectattr('status', 'equalto', 'error') | list }}"
+
+    - name: Phone notification (ntfy)
+      ansible.builtin.uri:
+        url: "{{ ntfy_url }}"
+        method: POST
+        body: "{% for c in cert_soon %}{{ c.target }}: {{ c.days_left }} days left\n{% endfor %}{% for c in cert_err %}{{ c.target }}: unreadable\n{% endfor %}"
+        headers:
+          Title: "Certificates need attention ({{ (cert_soon + cert_err) | length }})"
+          Tags: "lock"
+          Priority: "4"
+      when: (cert_soon + cert_err) | length > 0 and (ntfy_url | default('')) | length > 0

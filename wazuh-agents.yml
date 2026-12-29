@@ -1,0 +1,91 @@
+# wazuh-agents.yml: install the Wazuh agent on every host in the wazuh_agents group.
+# Run:  ansible-playbook wazuh-agents.yml
+# The agent version must never be newer than the server, so both are held and upgraded by hand.
+- name: Find the server version
+  hosts: wazuh
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Read the installed manager version
+      ansible.builtin.command: dpkg-query -W -f ${Version} wazuh-manager
+      register: manager_version
+      changed_when: false
+
+- name: Install the Wazuh agent
+  hosts: wazuh_agents
+  become: true
+  gather_facts: true
+  vars:
+    wazuh_server: "{{ hostvars['wazuh'].ansible_host }}"
+    wazuh_agent_version: "{{ hostvars['wazuh'].manager_version.stdout }}"
+    wazuh_key_fingerprint: 0DCFCA5547B19D2A6099506096B3EE5F29111145
+  tasks:
+    - name: Check that the server is reachable (1514 events, 1515 enrollment)
+      ansible.builtin.wait_for:
+        host: "{{ wazuh_server }}"
+        port: "{{ item }}"
+        timeout: 10
+      loop: [1514, 1515]
+
+    - name: Install tools needed for the repository
+      ansible.builtin.apt:
+        name: [gnupg, ca-certificates, curl]
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    - name: Download the Wazuh signing key
+      ansible.builtin.command:
+        cmd: curl -fsS -o /usr/share/keyrings/wazuh.asc https://packages.wazuh.com/key/GPG-KEY-WAZUH
+        creates: /usr/share/keyrings/wazuh.asc
+
+    - name: Verify the signing key
+      ansible.builtin.shell: gpg --show-keys --with-colons /usr/share/keyrings/wazuh.asc | awk -F':' '/^fpr/ {print $10; exit}'
+      register: key_fpr
+      changed_when: false
+      failed_when: key_fpr.stdout != wazuh_key_fingerprint
+
+    - name: Add the Wazuh repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/wazuh.list
+        mode: "0644"
+        content: |
+          deb [signed-by=/usr/share/keyrings/wazuh.asc] https://packages.wazuh.com/4.x/apt/ stable main
+
+    - name: Install the agent, same version as the server
+      ansible.builtin.apt:
+        name: "wazuh-agent={{ wazuh_agent_version }}"
+        state: present
+        update_cache: true
+        lock_timeout: 300
+      environment:
+        WAZUH_MANAGER: "{{ wazuh_server }}"
+        WAZUH_AGENT_NAME: "{{ inventory_hostname }}"
+
+    - name: Hold the agent so weekly patching does not upgrade it past the server
+      ansible.builtin.dpkg_selections:
+        name: wazuh-agent
+        selection: hold
+
+    - name: Start the agent now and at boot
+      ansible.builtin.systemd:
+        name: wazuh-agent
+        state: started
+        enabled: true
+        daemon_reload: true
+
+- name: Show the result
+  hosts: wazuh
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Wait until every agent is connected
+      ansible.builtin.command: /var/ossec/bin/agent_control -l
+      register: agents
+      changed_when: false
+      retries: 12
+      delay: 10
+      until: agents.stdout_lines | select('search', ', Active$') | list | length >= groups['wazuh_agents'] | length
+    - name: List the agents
+      ansible.builtin.debug:
+        msg: "{{ agents.stdout_lines }}"

@@ -1,0 +1,39 @@
+# monitoring-sync.yml: tell Prometheus about every machine in the inventory, so Grafana shows new guests by itself.
+# Run:  ansible-playbook monitoring-sync.yml      (also runs every hour from cron on this LXC)
+# Prometheus rereads the file within a minute. No restart and no dashboard edits.
+- name: Find out whether each guest is a VM or a container
+  hosts: homelab:automation
+  gather_facts: true
+  ignore_unreachable: true
+  tasks: []
+
+- name: Write the target list for Prometheus
+  hosts: monitor
+  become: true
+  gather_facts: false
+  vars:
+    members: "{{ (groups['homelab'] + ['automation']) | unique | sort }}"
+  tasks:
+    - name: Stop without changes if a guest could not be checked
+      ansible.builtin.assert:
+        that: hostvars[item].ansible_virtualization_type is defined
+        fail_msg: "{{ item }} is unreachable. The old target list stays in place."
+        quiet: true
+      loop: "{{ members }}"
+
+    - name: Targets folder
+      ansible.builtin.file:
+        path: /opt/monitoring/prometheus/targets
+        state: directory
+        mode: "0755"
+
+    - name: Target list
+      ansible.builtin.copy:
+        dest: /opt/monitoring/prometheus/targets/nodes.yml
+        mode: "0644"
+        content: |
+          # Managed by Ansible (monitoring-sync.yml). Do not edit: change inventory.yml instead.
+          {% for h in members %}
+          - targets: ['{{ hostvars[h].monitoring_target | default((hostvars[h].ansible_host | default('192.0.2.30')) ~ ':9100') }}']
+            labels: {host: {{ hostvars[h].monitoring_name | default(h) }}, kind: {{ 'lxc' if hostvars[h].ansible_virtualization_type in ['lxc', 'container'] else 'vm' }}}
+          {% endfor %}

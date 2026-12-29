@@ -1,0 +1,82 @@
+# wazuh-protect.yml: block SSH password guessing for 10 minutes, and watch important files on every agent.
+# Run:  ansible-playbook wazuh-protect.yml
+# Unblock an address early (on the machine that blocked it):
+#   iptables -D INPUT -s <address> -j DROP; iptables -D FORWARD -s <address> -j DROP
+- name: Protect the homelab with Wazuh
+  hosts: wazuh
+  become: true
+  gather_facts: false
+  vars:
+    block_seconds: 600
+    # Never blocked. The router addresses matter most: Tailscale logins arrive as 192.168.x.1.
+    never_block:
+      - 192.0.2.1
+      - 198.51.100.1
+      - 10.0.30.1
+      - 203.0.113.1
+      - 192.0.2.3       # Proxmox
+      - 192.0.2.10      # unifi
+      - 192.0.2.20      # monitor
+      - 192.0.2.30      # automation (Ansible)
+      - 192.0.2.40      # wazuh
+      - 198.51.100.10      # auth
+      - 198.51.100.100     # ubuntu (internal proxy)
+      - 203.0.113.2       # nginx
+      - 203.0.113.10      # web
+      - 100.64.0.0/10      # Tailscale devices
+  tasks:
+    - name: Automatic blocking and the never-block list
+      ansible.builtin.blockinfile:
+        path: /var/ossec/etc/ossec.conf
+        insertafter: EOF
+        backup: true
+        marker: "<!-- {mark} ANSIBLE automatic blocking -->"
+        block: |
+          <ossec_config>
+            <global>
+          {% for a in never_block %}
+              <white_list>{{ a }}</white_list>
+          {% endfor %}
+            </global>
+            <!-- 5712: many unknown users, 5720 and 5763: many wrong passwords, all from one address -->
+            <active-response>
+              <disabled>no</disabled>
+              <command>firewall-drop</command>
+              <location>local</location>
+              <rules_id>5712,5720,5763</rules_id>
+              <timeout>{{ block_seconds }}</timeout>
+            </active-response>
+          </ossec_config>
+      register: conf
+
+    - name: Homelab alert rules
+      ansible.builtin.copy:
+        src: wazuh_homelab_rules.xml
+        dest: /var/ossec/etc/rules/homelab_rules.xml
+        owner: wazuh
+        group: wazuh
+        mode: "0660"
+      register: rules
+
+    - name: Files to watch, sent to every agent
+      ansible.builtin.copy:
+        src: wazuh_agent.conf
+        dest: /var/ossec/etc/shared/default/agent.conf
+        owner: wazuh
+        group: wazuh
+        mode: "0660"
+        validate: /var/ossec/bin/verify-agent-conf -f %s
+
+    - name: Check the configuration
+      ansible.builtin.command: /var/ossec/bin/wazuh-analysisd -t
+      changed_when: false
+
+    # Only the alert engine. A full manager restart throws away a running vulnerability update.
+    - name: Restart the alert engine
+      ansible.builtin.shell: |
+        pkill -TERM -x wazuh-analysisd
+        for i in $(seq 30); do pgrep -x wazuh-analysisd >/dev/null || break; sleep 1; done
+        /var/ossec/bin/wazuh-analysisd
+        sleep 3
+        pgrep -x wazuh-analysisd
+      when: conf is changed or rules is changed

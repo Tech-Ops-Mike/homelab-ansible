@@ -1,0 +1,42 @@
+# wazuh-sso.yml: sign in to Wazuh with Authentik (SAML). The local admin login keeps working.
+# Run:  ansible-playbook wazuh-sso.yml
+# Authentik side: app "Wazuh", group homelab-admins, sends the role wazuh-admin.
+# files/wazuh_authentik_meta.xml is Authentik's public metadata. Refresh it if Authentik's signing certificate changes.
+# Undo: old files are in /root/wazuh-sso-backup on the VM.
+- name: Authentik sign-in for Wazuh
+  hosts: wazuh
+  become: true
+  gather_facts: false
+  vars:
+    wazuh_url: https://wazuh.example.internal
+  tasks:
+    - name: Copy Authentik's public metadata
+      ansible.builtin.copy:
+        src: wazuh_authentik_meta.xml
+        dest: /etc/wazuh-indexer/opensearch-security/wazuh_authentik_meta.xml
+        owner: wazuh-indexer
+        group: wazuh-indexer
+        mode: "0640"
+
+    - name: Copy the setup script
+      ansible.builtin.copy:
+        src: wazuh_sso.py
+        dest: /root/wazuh_sso.py
+        mode: "0700"
+
+    - name: Turn on SAML
+      ansible.builtin.command: python3 /root/wazuh_sso.py {{ wazuh_url }}
+      register: sso
+      changed_when: "'CHANGED' in sso.stdout"
+
+    - name: Show what changed
+      ansible.builtin.debug:
+        msg: "{{ sso.stdout }}"
+
+    - name: Wait for the dashboard
+      ansible.builtin.command: curl -sk -o /dev/null -w "%{http_code}" https://127.0.0.1/app/login
+      register: dash
+      changed_when: false
+      retries: 18
+      delay: 10
+      until: dash.stdout == '200'

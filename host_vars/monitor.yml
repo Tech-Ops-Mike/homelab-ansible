@@ -1,0 +1,3 @@
+# monitor (LXC 106): node-exporter already runs inside its monitoring stack.
+baseline_node_exporter: false
+monitoring_target: node-exporter:9100   # same Docker network as Prometheus

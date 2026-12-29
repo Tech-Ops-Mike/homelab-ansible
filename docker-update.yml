@@ -1,0 +1,122 @@
+# docker-update.yml: update Docker containers to the newest image for their tag.
+#  1. backs up databases first (VM 101: full app-data backup; other guests: dumps of
+#     postgres/mariadb/mongo containers to /var/backups/docker-update, last 5 kept)
+#  2. pulls images and recreates ONLY the containers whose image changed
+#  3. waits until they are running/healthy, prunes old images
+#  4. sends an ntfy summary, then refreshes the image check for Grafana
+#
+# Options (Semaphore asks for them; CLI: -e):
+#   update_projects: "netbox,gitea"   only these Compose projects (empty = all)
+#   low_risk_only: true               only images matching low_risk_images (no databases or apps)
+# Examples:
+#   ansible-playbook docker-update.yml --limit web
+#   ansible-playbook docker-update.yml -e update_projects=netbox
+#   ansible-playbook docker-update.yml -e low_risk_only=true
+- name: Update Docker containers
+  hosts: homelab
+  become: true
+  gather_facts: false
+  serial: 1                    # one guest at a time
+  ignore_unreachable: true
+  vars:
+    update_projects: ""
+    low_risk_only: false
+    low_risk_images: "node-exporter|cadvisor|uptime-kuma|grafana|prometheus|alertmanager|pve-exporter"
+  tasks:
+    - name: Find Docker Compose projects
+      ansible.builtin.script: files/homelab-docker.py list
+      args:
+        executable: python3
+      register: compose_projects
+      changed_when: false
+
+    - name: Update this guest
+      when: (compose_projects.stdout | from_json | length) > 0
+      block:
+        - name: Back up (VM 101) - full app-data backup
+          ansible.builtin.command: /usr/local/sbin/homelab-appdata-backup.sh
+          when: inventory_hostname == 'ubuntu-docker' and not (low_risk_only | bool)
+          changed_when: false
+
+        - name: Back up (other guests) - dump database containers
+          ansible.builtin.script: files/homelab-docker.py dbdump
+          args:
+            executable: python3
+          register: dbdump
+          when: inventory_hostname != 'ubuntu-docker' and not (low_risk_only | bool)
+          changed_when: false
+          failed_when: dbdump.rc != 0 or (dbdump.stdout | from_json | selectattr('status', 'equalto', 'failed') | list | length) > 0
+
+        - name: Pull newer images and recreate changed containers
+          ansible.builtin.script: >-
+            files/homelab-docker.py update
+            {{ "--projects '" ~ update_projects ~ "'" if (update_projects | string | length) > 0 else '' }}
+            {{ "--images '" ~ low_risk_images ~ "'" if (low_risk_only | bool) else '' }}
+          args:
+            executable: python3
+          register: docker_update
+          changed_when: (docker_update.stdout | from_json | map(attribute='changed') | flatten | length) > 0
+
+        - name: Record the result
+          ansible.builtin.set_fact:
+            docker_results: "{{ docker_update.stdout | from_json }}"
+
+        - name: Show what changed
+          ansible.builtin.debug:
+            msg: "{{ docker_results | map(attribute='project') | zip(docker_results | map(attribute='changed'), docker_results | map(attribute='status')) | list }}"
+
+        - name: Fail this guest if a container did not come back healthy
+          ansible.builtin.fail:
+            msg: "{{ docker_results | rejectattr('status', 'equalto', 'ok') | list }}"
+          when: (docker_results | rejectattr('status', 'equalto', 'ok') | list | length) > 0
+
+      rescue:
+        - name: Record the failure (the play moves on to the next guest)
+          ansible.builtin.set_fact:
+            docker_failed: true
+
+- name: Report the results
+  hosts: localhost
+  gather_facts: false
+  vars:
+    low_risk_only: false
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        failed_guests: "{% set n = namespace(l=[]) %}{% for h in groups['homelab'] %}{% if hostvars[h].docker_failed is defined %}{% set n.l = n.l + [h] %}{% endif %}{% endfor %}{{ n.l }}"
+        summary: |
+          {% for h in groups['homelab'] if hostvars[h].docker_results is defined or hostvars[h].docker_failed is defined %}
+          {% set changed = (hostvars[h].docker_results | default([])) | selectattr('changed') | list %}
+          {{ h }}: {{ 'FAILED - ' if hostvars[h].docker_failed is defined else '' }}{% if changed %}{% for r in changed %}{{ r.project }} ({{ r.changed | join(', ') }}){{ '; ' if not loop.last else '' }}{% endfor %}{% else %}no updates{% endif %}
+
+          {% endfor %}
+
+    - name: Show the summary
+      ansible.builtin.debug:
+        msg: "{{ summary.splitlines() | select | list }}"
+
+    - name: Write homelab_docker_update.prom
+      ansible.builtin.copy:
+        dest: "{{ metrics_dir }}/homelab_docker_update.prom"
+        mode: "0644"
+        content: |
+          # HELP homelab_docker_update_last_run_timestamp_seconds When docker-update.yml last finished
+          # TYPE homelab_docker_update_last_run_timestamp_seconds gauge
+          homelab_docker_update_last_run_timestamp_seconds{mode="{{ 'low_risk' if low_risk_only | bool else 'full' }}"} {{ lookup('pipe', 'date +%s') }}
+          # HELP homelab_docker_update_failed Guests that failed in the last container update
+          # TYPE homelab_docker_update_failed gauge
+          homelab_docker_update_failed {{ failed_guests | length }}
+
+    - name: Send a phone notification (ntfy)
+      ansible.builtin.uri:
+        url: "{{ ntfy_url }}"
+        method: POST
+        body: "{{ summary }}"
+        headers:
+          Title: "Container update{{ ' (low-risk)' if low_risk_only | bool else '' }} {{ 'finished' if failed_guests | length == 0 else 'had problems' }}"
+          Tags: "{{ 'whale' if failed_guests | length == 0 else 'warning' }}"
+          Priority: "{{ '3' if failed_guests | length == 0 else '4' }}"
+      when: (ntfy_url | default('')) | length > 0
+
+- name: Refresh the image check for Grafana
+  ansible.builtin.import_playbook: check-images.yml

@@ -1,0 +1,73 @@
+# wazuh-tuning.yml: quiet harmless alerts, take in OPNsense logs, and publish Wazuh numbers for Grafana.
+# Run:  ansible-playbook wazuh-tuning.yml
+- name: Tune Wazuh
+  hosts: wazuh
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Homelab alert rules
+      ansible.builtin.copy:
+        src: wazuh_homelab_rules.xml
+        dest: /var/ossec/etc/rules/homelab_rules.xml
+        owner: wazuh
+        group: wazuh
+        mode: "0660"
+      register: rules
+
+    - name: Decoder for Suricata alerts from OPNsense
+      ansible.builtin.copy:
+        src: wazuh_homelab_decoders.xml
+        dest: /var/ossec/etc/decoders/homelab_decoders.xml
+        owner: wazuh
+        group: wazuh
+        mode: "0660"
+      register: decoders
+
+    - name: Accept syslog from OPNsense only (UDP 514)
+      ansible.builtin.blockinfile:
+        path: /var/ossec/etc/ossec.conf
+        insertafter: EOF
+        marker: "<!-- {mark} ANSIBLE opnsense syslog -->"
+        block: |
+          <ossec_config>
+            <remote>
+              <connection>syslog</connection>
+              <port>514</port>
+              <protocol>udp</protocol>
+              <allowed-ips>192.0.2.1</allowed-ips>
+              <local_ip>192.0.2.40</local_ip>
+            </remote>
+          </ossec_config>
+      register: conf
+
+    - name: Check the configuration before restarting
+      ansible.builtin.command: /var/ossec/bin/wazuh-analysisd -t
+      changed_when: false
+
+    - name: Restart the manager
+      ansible.builtin.systemd:
+        name: wazuh-manager
+        state: restarted
+      when: rules is changed or decoders is changed or conf is changed
+
+    - name: Metrics script for Grafana
+      ansible.builtin.copy:
+        src: wazuh_metrics.py
+        dest: /usr/local/sbin/wazuh_metrics.py
+        mode: "0700"
+
+    - name: Run it every 5 minutes
+      ansible.builtin.copy:
+        dest: /etc/cron.d/wazuh-metrics
+        mode: "0644"
+        content: |
+          # Managed by Ansible (wazuh-tuning.yml)
+          */5 * * * * root /usr/bin/python3 /usr/local/sbin/wazuh_metrics.py
+
+    - name: Run it once now
+      ansible.builtin.command: python3 /usr/local/sbin/wazuh_metrics.py
+      changed_when: false
+      retries: 6
+      delay: 10
+      register: m
+      until: m.rc == 0

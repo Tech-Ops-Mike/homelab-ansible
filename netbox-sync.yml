@@ -1,0 +1,110 @@
+# netbox-sync.yml: keep NetBox's virtual machine list in step with the real guests.
+# Play 1 gathers facts (CPU, memory, root disk, OS, interfaces, IPs) from every guest.
+# Play 2 hands them to files/netbox_sync.py, which runs inside the NetBox container on VM 101
+# through manage.py nbshell. Sizes and power state come from Proxmox through pve-exporter
+# (Prometheus API, read-only). No NetBox or Proxmox API token is needed.
+# It never renames or deletes, and never moves an IP that belongs to something else.
+# Dry run: ansible-playbook netbox-sync.yml --check   (all changes rolled back, list printed)
+# Semaphore: "11. NetBox sync (dry run)" and "12. NetBox sync" (daily 06:45).
+- name: Collect facts from every guest
+  hosts: homelab
+  gather_facts: true
+  gather_subset: [hardware, network, virtual]
+  ignore_unreachable: true
+  tasks:
+    - name: Build this guest's NetBox record
+      ansible.builtin.set_fact:
+        nb_record:
+          name: "{{ netbox_name | default(inventory_hostname) }}"
+          vcpus: "{{ ansible_facts.processor_vcpus }}"          # fallback only; Proxmox values win
+          memory_mb: "{{ ansible_facts.memtotal_mb }}"
+          disk_mb: "{{ ((ansible_facts.mounts | selectattr('mount', 'equalto', '/') | map(attribute='size_total') | first | default(0)) / 1048576) | int }}"
+          # Debian by major version (12), Ubuntu by release (26.04): stays the same across point releases
+          platform: "{{ ansible_facts.distribution }} {{ ansible_facts.distribution_major_version if ansible_facts.distribution == 'Debian' else ansible_facts.distribution_version }}"
+          primary_ip: "{{ ansible_facts.default_ipv4.address | default('') }}"
+          interfaces: "{{ ansible_facts.interfaces | map('regex_replace', '-', '_') | map('extract', ansible_facts) | list }}"
+      when: ansible_facts.virtualization_type is defined
+
+- name: Update NetBox
+  hosts: ubuntu-docker        # VM 101, where the NetBox container runs
+  gather_facts: false
+  become: true
+  vars:
+    nb_guests: []
+  tasks:
+    - name: Combine every reachable guest with the hand-listed ones (netbox_static_vms)
+      ansible.builtin.set_fact:
+        nb_guests: "{{ nb_guests + [hostvars[item].nb_record] }}"
+      loop: "{{ groups['homelab'] }}"
+      when: hostvars[item].nb_record is defined
+
+    - name: Ask Prometheus for the Proxmox view (pve-exporter)
+      ansible.builtin.uri:
+        url: "{{ netbox_prometheus_url }}/api/v1/query?query={{ (item ~ '{id=~\"(qemu|lxc)/.*\"}') | urlencode }}"
+        return_content: true
+      loop: [pve_guest_info, pve_memory_size_bytes, pve_disk_size_bytes, pve_cpu_usage_limit, pve_up]
+      register: pve_q
+      delegate_to: localhost
+      become: false
+      check_mode: false
+
+    - name: Write the data file and the sync script
+      ansible.builtin.copy:
+        dest: "{{ item.dest }}"
+        content: "{{ item.content }}"
+        mode: "0600"
+      check_mode: false
+      loop:
+        - dest: /tmp/netbox-sync.json
+          content: "{{ {'dry_run': ansible_check_mode, 'cluster': netbox_cluster, 'site': netbox_site, 'guests': nb_guests + netbox_static_vms, 'pve': dict(pve_q.results | map(attribute='item') | zip(pve_q.results | map(attribute='json') | map(attribute='data') | map(attribute='result')))} | to_json }}"
+        - dest: /tmp/netbox_sync.py
+          content: "{{ lookup('file', 'files/netbox_sync.py') }}"
+      loop_control:
+        label: "{{ item.dest }}"
+
+    - name: Run the sync inside the NetBox container
+      ansible.builtin.shell: |
+        set -e
+        docker cp /tmp/netbox-sync.json {{ netbox_container }}:/tmp/netbox-sync.json
+        docker cp /tmp/netbox_sync.py {{ netbox_container }}:/tmp/netbox_sync.py
+        echo "exec(open('/tmp/netbox_sync.py').read())" | docker exec -i {{ netbox_container }} /opt/netbox/netbox/manage.py nbshell 2>&1 | tail -n 15
+        docker exec {{ netbox_container }} rm -f /tmp/netbox-sync.json /tmp/netbox_sync.py
+        rm -f /tmp/netbox-sync.json /tmp/netbox_sync.py
+      check_mode: false
+      changed_when: false
+      register: nb_run
+
+    - name: Parse the result
+      ansible.builtin.set_fact:
+        nb_result: "{{ nb_run.stdout_lines | select('search', 'NBSYNC ') | map('regex_replace', '^.*?NBSYNC ', '') | first | default('{}') | from_json }}"
+
+    - name: Fail if the sync script crashed
+      ansible.builtin.fail:
+        msg: "{{ nb_run.stdout_lines | reject('search', 'warn|loaded config') | list }}"
+      when: nb_result.changes is not defined
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "{{ 'DRY RUN, nothing saved' if nb_result.dry_run else 'Saved to NetBox' }}"
+          - "Changes ({{ nb_result.changes | length }}): {{ nb_result.changes }}"
+          - "Conflicts ({{ nb_result.conflicts | length }}): {{ nb_result.conflicts }}"
+          - "In NetBox but not checked: {{ nb_result.not_in_facts }}"
+
+    - name: Write homelab_netbox_sync.prom
+      ansible.builtin.copy:
+        dest: "{{ metrics_dir }}/homelab_netbox_sync.prom"
+        mode: "0644"
+        content: |
+          # HELP homelab_netbox_sync_changes Changes made (or proposed, in a dry run) by the last netbox-sync.yml
+          # TYPE homelab_netbox_sync_changes gauge
+          homelab_netbox_sync_changes{dry_run="{{ nb_result.dry_run | lower }}"} {{ nb_result.changes | length }}
+          # HELP homelab_netbox_sync_conflicts IPs that belong to another object in NetBox
+          # TYPE homelab_netbox_sync_conflicts gauge
+          homelab_netbox_sync_conflicts {{ nb_result.conflicts | length }}
+          # HELP homelab_netbox_sync_last_timestamp_seconds When netbox-sync.yml last ran
+          # TYPE homelab_netbox_sync_last_timestamp_seconds gauge
+          homelab_netbox_sync_last_timestamp_seconds {{ lookup('pipe', 'date +%s') }}
+      delegate_to: localhost
+      become: false
+      check_mode: false

@@ -1,0 +1,142 @@
+# baseline.yml: the standard every guest should match. Safe to run again and again.
+# Apply:        ansible-playbook baseline.yml            (Semaphore: "9. Apply baseline")
+# Drift check:  ansible-playbook baseline.yml --check --diff   (Semaphore: "8. Baseline drift check", weekly)
+# SSH settings are intentionally NOT managed (logins from the main PC stay as they are).
+# Per-host exceptions live in host_vars/ (monitor: node-exporter already runs in its stack).
+- name: Homelab baseline
+  hosts: homelab
+  become: true
+  gather_facts: false
+  ignore_unreachable: true
+  tasks:
+    - name: Baseline packages
+      ansible.builtin.apt:
+        name: "{{ baseline_packages }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      register: b_pkgs
+
+    - name: Timezone (/etc/localtime)
+      ansible.builtin.file:
+        src: "/usr/share/zoneinfo/{{ baseline_timezone }}"
+        dest: /etc/localtime
+        state: link
+        force: true
+      register: b_tz
+
+    - name: Timezone (/etc/timezone)
+      ansible.builtin.copy:
+        dest: /etc/timezone
+        content: "{{ baseline_timezone }}\n"
+        mode: "0644"
+      register: b_tz2
+
+    - name: Daily security updates (unattended-upgrades on, no automatic reboot)
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        mode: "0644"
+        content: |
+          // Managed by Ansible (baseline.yml). Weekly full patching runs separately (patch.yml).
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+      register: b_uu
+
+    - name: Login banner
+      ansible.builtin.copy:
+        dest: /etc/motd
+        mode: "0644"
+        content: |
+
+          {{ inventory_hostname }} - TechOpsMike homelab. Managed by Ansible (baseline.yml, Mike/homelab-ansible).
+
+      register: b_motd
+
+    - name: Is something already serving metrics on port 9100?
+      ansible.builtin.shell: ss -ltnH 'sport = :9100' | grep -q . && echo yes || echo no
+      register: ne_port
+      changed_when: false
+      check_mode: false
+      when: baseline_node_exporter | bool
+
+    - name: node-exporter folder
+      ansible.builtin.file:
+        path: /opt/monitoring-agents
+        state: directory
+        mode: "0755"
+      when: baseline_node_exporter | bool and ne_port.stdout == 'no'
+
+    - name: node-exporter compose file (only where nothing listens on 9100)
+      ansible.builtin.copy:
+        dest: /opt/monitoring-agents/docker-compose.yml
+        mode: "0644"
+        content: |
+          # Managed by Ansible (baseline.yml): node-exporter scraped by Prometheus on the monitor LXC.
+          services:
+            node-exporter:
+              image: prom/node-exporter:latest
+              container_name: node-exporter
+              restart: unless-stopped
+              network_mode: host
+              pid: host
+              command:
+                - --path.rootfs=/host
+                - --web.listen-address=:9100
+              volumes:
+                - /:/host:ro
+      register: b_ne
+      when: baseline_node_exporter | bool and ne_port.stdout == 'no'
+
+    - name: Start node-exporter
+      ansible.builtin.command: docker compose up -d
+      args:
+        chdir: /opt/monitoring-agents
+      when: b_ne is changed and not ansible_check_mode
+
+    - name: Count drift (changed settings) on this host
+      ansible.builtin.set_fact:
+        baseline_drift: "{{ [b_pkgs, b_tz, b_tz2, b_uu, b_motd, b_ne] | select('changed') | list | length }}"
+        baseline_drift_items: "{{ ['packages', 'timezone', 'timezone', 'unattended-upgrades', 'motd', 'node-exporter'] | zip([b_pkgs, b_tz, b_tz2, b_uu, b_motd, b_ne]) | selectattr('1', 'changed') | map(attribute='0') | unique | list }}"
+
+- name: Report baseline results
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        drift_total: "{% set n = namespace(c=0) %}{% for h in groups['homelab'] %}{% set n.c = n.c + (hostvars[h].baseline_drift | default(0) | int) %}{% endfor %}{{ n.c }}"
+        drift_lines: |
+          {% for h in groups['homelab'] %}
+          {{ h }}: {{ (hostvars[h].baseline_drift_items | default(['unreachable'])) | join(', ') or 'compliant' }}
+          {% endfor %}
+
+    - name: Show the summary
+      ansible.builtin.debug:
+        msg: "{{ drift_lines.splitlines() }}"
+
+    - name: Write homelab_baseline.prom (check runs only)
+      ansible.builtin.copy:
+        dest: "{{ metrics_dir }}/homelab_baseline.prom"
+        mode: "0644"
+        content: |
+          # HELP homelab_baseline_drift Settings that differ from baseline.yml (last drift check)
+          # TYPE homelab_baseline_drift gauge
+          {% for h in groups['homelab'] if hostvars[h].baseline_drift is defined %}
+          homelab_baseline_drift{guest="{{ h }}"} {{ hostvars[h].baseline_drift }}
+          {% endfor %}
+          # HELP homelab_baseline_check_last_timestamp_seconds When the baseline drift check last ran
+          # TYPE homelab_baseline_check_last_timestamp_seconds gauge
+          homelab_baseline_check_last_timestamp_seconds {{ lookup('pipe', 'date +%s') }}
+      check_mode: false
+      when: ansible_check_mode
+
+    - name: Phone notification when a drift check finds differences
+      ansible.builtin.uri:
+        url: "{{ ntfy_url }}"
+        method: POST
+        body: "{{ drift_lines }}"
+        headers:
+          Title: "Baseline drift on {{ drift_total }} setting(s)"
+          Tags: "mag"
+      check_mode: false
+      when: ansible_check_mode and (drift_total | int) > 0 and (ntfy_url | default('')) | length > 0

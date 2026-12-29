@@ -1,0 +1,4 @@
+# Example values only.
+opnsense_rules:
+  - { seq: 1, description: Example allow DNS to the router, action: pass, interface: lan, ip_protocol: inet, protocol: UDP, source_net: any, destination_net: 192.0.2.1, destination_port: "53" }
+  - { seq: 2, description: Example block everything else, action: block, interface: lan, ip_protocol: inet, protocol: any, source_net: any, destination_net: any, log: true }

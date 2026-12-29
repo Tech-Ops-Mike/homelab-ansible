@@ -1,0 +1,38 @@
+# Inventory: every machine Ansible manages, grouped by VLAN.
+# Ansible logs in as the "ansible" user with the key in /root/.ssh/ansible_ed25519
+# (Semaphore uses its own copy of the same key).
+homelab:
+  children:
+    servers:            # VLAN 20
+      hosts:
+        ubuntu-docker: { ansible_host: 198.51.100.100 }   # VM 101: Docker apps + internal NPM
+        auth:          { ansible_host: 198.51.100.10 }    # LXC 107: Authentik
+    mgmt:               # VLAN 10
+      hosts:
+        unifi:         { ansible_host: 192.0.2.10 }    # LXC 104: UniFi controller
+        monitor:       { ansible_host: 192.0.2.20 }    # LXC 106: Kuma, Prometheus, Grafana
+        wazuh:         { ansible_host: 192.0.2.40 }    # VM 109: Wazuh SIEM (built by homelab-terraform)
+    dmz:                # VLAN 99
+      hosts:
+        nginx:         { ansible_host: 203.0.113.2 }     # LXC 102: public NPM
+        web:           { ansible_host: 203.0.113.10 }    # LXC 105: Ghost + personal site
+
+# Not managed on purpose:
+#  - pve (Proxmox host): patch by hand; an unattended host reboot takes every guest down.
+#  - automation (this LXC): it runs the playbooks; it patches itself with unattended-upgrades.
+
+# Machines that report to Wazuh (wazuh-agents.yml). Every VLAN with an agent needs an OPNsense rule that
+# allows TCP 1514-1515 to 192.0.2.40, above its block rules. SERVERS and DMZ have one; MGMT does not need one.
+wazuh_agents:
+  hosts:
+    ubuntu-docker:
+    auth:
+    unifi:
+    monitor:
+    nginx:
+    web:
+    automation: { ansible_connection: local, ansible_become: false }   # LXC 108, this machine
+
+# Adding a new VM or container:
+#  1. add it above under its VLAN, and to wazuh_agents
+#  2. ansible-playbook new-guest.yml

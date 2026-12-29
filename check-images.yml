@@ -1,0 +1,44 @@
+# check-images.yml: find containers whose image tag has a newer version in its registry.
+# Downloads nothing and changes nothing. Results go to Prometheus/Grafana
+# (homelab_container_update_available). Semaphore runs it daily at 06:15.
+# Run:  ansible-playbook check-images.yml
+- name: Check for newer container images
+  hosts: homelab
+  become: true
+  gather_facts: false
+  ignore_unreachable: true
+  tasks:
+    - name: Compare each running container's image digest with the registry
+      ansible.builtin.script: files/homelab-docker.py check
+      args:
+        executable: python3
+      register: img_check
+      changed_when: false
+
+    - name: Keep the results
+      ansible.builtin.set_fact:
+        images: "{{ img_check.stdout | from_json }}"
+
+    - name: Containers with a newer image
+      ansible.builtin.debug:
+        msg: "{{ images | selectattr('status', 'equalto', 'update') | map(attribute='container') | list or 'all current' }}"
+
+- name: Publish the results to Prometheus
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Write homelab_images.prom
+      ansible.builtin.copy:
+        dest: "{{ metrics_dir }}/homelab_images.prom"
+        mode: "0644"
+        content: |
+          # HELP homelab_container_update_available 1 if the container's image tag has a newer version (status: current/update/unknown/error)
+          # TYPE homelab_container_update_available gauge
+          {% for h in groups['homelab'] if hostvars[h].images is defined %}
+          {% for c in hostvars[h].images %}
+          homelab_container_update_available{guest="{{ h }}",project="{{ c.project }}",container="{{ c.container }}",image="{{ c.image }}",status="{{ c.status }}"} {{ 1 if c.status == 'update' else 0 }}
+          {% endfor %}
+          {% endfor %}
+          # HELP homelab_image_check_last_timestamp_seconds When check-images.yml last ran
+          # TYPE homelab_image_check_last_timestamp_seconds gauge
+          homelab_image_check_last_timestamp_seconds {{ lookup('pipe', 'date +%s') }}

@@ -1,0 +1,140 @@
+# wazuh-server.yml: install the Wazuh SIEM (indexer, manager, dashboard) on the Terraform-built VM.
+# Run:  ansible-playbook wazuh-server.yml
+# Safe to run again: the installer is skipped once Wazuh is there.
+- name: Install and configure the Wazuh server
+  hosts: wazuh
+  become: true
+  gather_facts: true
+  vars:
+    wazuh_series: "4.14"          # 5.x needs far more disk, so stay on 4.14 for now
+    wazuh_retention_days: 30
+    wazuh_packages: [wazuh-indexer, wazuh-manager, wazuh-dashboard]
+  tasks:
+    - name: Wait for cloud-init to finish the first boot
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+      failed_when: false
+
+    - name: Set the timezone
+      community.general.timezone:
+        name: "{{ baseline_timezone }}"
+
+    - name: Update Ubuntu
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: dist
+        lock_timeout: 300
+
+    - name: Install the guest agent, metrics exporter and tools the installer needs
+      ansible.builtin.apt:
+        name: [qemu-guest-agent, curl, tar, gnupg, prometheus-node-exporter]
+        state: present
+        lock_timeout: 300
+
+    # curl instead of get_url/uri: ansible-core 2.14 cannot make HTTPS calls on Python 3.12.
+    - name: Download the official Wazuh installer
+      ansible.builtin.command:
+        cmd: curl -fsS -o /root/wazuh-install.sh https://packages.wazuh.com/{{ wazuh_series }}/wazuh-install.sh
+        creates: /root/wazuh-install.sh
+
+    # Output is hidden because the installer prints the admin password.
+    - name: Install Wazuh, all in one (takes 5 to 15 minutes)
+      ansible.builtin.command:
+        cmd: bash /root/wazuh-install.sh -a
+        chdir: /root
+        creates: /root/wazuh-install-files.tar
+      no_log: true
+
+    - name: Keep the generated passwords readable by root only
+      ansible.builtin.file:
+        path: /root/wazuh-install-files.tar
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Hold the Wazuh packages so weekly patching does not upgrade them
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: "{{ wazuh_packages }}"
+
+    - name: Make sure the services run now and at boot
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop: "{{ wazuh_packages + ['filebeat'] }}"
+
+    - name: Read the indexer admin password
+      ansible.builtin.command: tar -O -xf /root/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt
+      register: wazuh_pw_file
+      changed_when: false
+      no_log: true
+
+    - name: Remember the password for this run
+      ansible.builtin.set_fact:
+        wazuh_admin_pw: >-
+          {{ (wazuh_pw_file.stdout | regex_findall("indexer_username: 'admin'\s+indexer_password: '([^']+)'")) | first }}
+      no_log: true
+
+    # The password goes in on stdin (curl -K -), so it never shows in the process list.
+    - name: Check for the retention policy
+      ansible.builtin.command:
+        cmd: curl -sk -K - -o /dev/null -w "%{http_code}" https://127.0.0.1:9200/_plugins/_ism/policies/homelab-retention
+        stdin: 'user = "admin:{{ wazuh_admin_pw }}"'
+      register: ism_policy
+      changed_when: false
+      retries: 12
+      delay: 10
+      until: ism_policy.stdout in ['200', '404']
+      no_log: true
+
+    - name: Write the retention policy (delete alert indexes after 30 days)
+      ansible.builtin.copy:
+        dest: /root/homelab-retention.json
+        mode: "0600"
+        content: |
+          {"policy": {
+            "description": "Delete Wazuh alerts after {{ wazuh_retention_days }} days",
+            "default_state": "keep",
+            "states": [
+              {"name": "keep", "actions": [],
+               "transitions": [{"state_name": "delete", "conditions": {"min_index_age": "{{ wazuh_retention_days }}d"}}]},
+              {"name": "delete", "actions": [{"delete": {}}], "transitions": []}
+            ],
+            "ism_template": [{"index_patterns": ["wazuh-alerts-*"], "priority": 100}]
+          }}
+
+    - name: Load the retention policy
+      ansible.builtin.command:
+        cmd: >-
+          curl -sk --fail -K - -X PUT -H "Content-Type: application/json"
+          -d @/root/homelab-retention.json https://127.0.0.1:9200/_plugins/_ism/policies/homelab-retention
+        stdin: 'user = "admin:{{ wazuh_admin_pw }}"'
+      when: ism_policy.stdout == '404'
+      no_log: true
+
+    - name: Apply the policy to indexes that already exist
+      ansible.builtin.command:
+        cmd: >-
+          curl -sk --fail -K - -X POST -H "Content-Type: application/json"
+          -d "{\"policy_id\": \"homelab-retention\"}" https://127.0.0.1:9200/_plugins/_ism/add/wazuh-alerts-*
+        stdin: 'user = "admin:{{ wazuh_admin_pw }}"'
+      when: ism_policy.stdout == '404'
+      no_log: true
+
+    - name: Delete the manager's own rotated log files after 30 days
+      ansible.builtin.copy:
+        dest: /etc/cron.d/wazuh-log-retention
+        mode: "0644"
+        content: |
+          # Managed by Ansible (wazuh-server.yml)
+          30 3 * * * root find /var/ossec/logs/alerts /var/ossec/logs/archives /var/ossec/logs/firewall -type f -mtime +{{ wazuh_retention_days }} -delete
+
+    - name: Check that the dashboard answers
+      ansible.builtin.command: curl -sk -o /dev/null -w "%{http_code}" https://127.0.0.1/app/login
+      register: dash
+      changed_when: false
+      retries: 18
+      delay: 10
+      until: dash.stdout == '200'

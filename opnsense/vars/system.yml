@@ -1,0 +1,6 @@
+# Example values only.
+opnsense_vlans:
+  - { description: MGMT, parent: igc1, tag: 10, device: vlan0.10 }
+  - { description: SERVERS, parent: igc1, tag: 20, device: vlan0.20 }
+opnsense_aliases:
+  - { name: web_ports, type: port, content: ["80", "443"], description: Web ports }

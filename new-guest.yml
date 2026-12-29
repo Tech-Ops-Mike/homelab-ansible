@@ -1,0 +1,9 @@
+# new-guest.yml: set up a new VM or container for everything: baseline, metrics, Wazuh, Grafana, update checks.
+# 1. Add it to inventory.yml (group for its VLAN, and wazuh_agents).
+# 2. Run:  ansible-playbook new-guest.yml
+# Safe to run any time. Machines that are already set up are left as they are.
+# Hosts outside VLAN 10 also need the OPNsense rule for Wazuh agents (TCP 1514-1515 to 192.0.2.40).
+- import_playbook: baseline.yml
+- import_playbook: wazuh-agents.yml
+- import_playbook: monitoring-sync.yml
+- import_playbook: check-updates.yml

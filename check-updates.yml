@@ -1,0 +1,60 @@
+# check-updates.yml: count pending updates on every guest without installing anything.
+# Results go to Prometheus (metric homelab_updates_pending) for the Grafana dashboard.
+# Run:  ansible-playbook check-updates.yml
+- name: Check for pending updates
+  hosts: homelab
+  become: true                # run commands as root through sudo
+  gather_facts: false
+  ignore_unreachable: true
+  tasks:
+    - name: Refresh package lists
+      ansible.builtin.apt:
+        update_cache: true
+      changed_when: false
+
+    - name: Count upgradable packages
+      ansible.builtin.shell: apt-get -s dist-upgrade | grep -c '^Inst ' || true
+      register: upgradable
+      changed_when: false
+
+    - name: Count security updates
+      ansible.builtin.shell: apt-get -s dist-upgrade | grep '^Inst ' | grep -ci security || true
+      register: security
+      changed_when: false
+
+    - name: Check whether a reboot is pending
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+
+    - name: Show the result
+      ansible.builtin.debug:
+        msg: "{{ upgradable.stdout }} updates ({{ security.stdout }} security), reboot pending: {{ reboot_flag.stat.exists }}"
+
+- name: Publish the results to Prometheus
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Write homelab_updates.prom
+      ansible.builtin.copy:
+        dest: "{{ metrics_dir }}/homelab_updates.prom"
+        mode: "0644"
+        content: |
+          # HELP homelab_updates_pending Packages with an update available (Ansible check-updates.yml)
+          # TYPE homelab_updates_pending gauge
+          {% for h in groups['homelab'] if hostvars[h].upgradable is defined and hostvars[h].upgradable.stdout is defined %}
+          homelab_updates_pending{guest="{{ h }}"} {{ hostvars[h].upgradable.stdout | int }}
+          {% endfor %}
+          # HELP homelab_security_updates_pending Security updates available
+          # TYPE homelab_security_updates_pending gauge
+          {% for h in groups['homelab'] if hostvars[h].security is defined and hostvars[h].security.stdout is defined %}
+          homelab_security_updates_pending{guest="{{ h }}"} {{ hostvars[h].security.stdout | int }}
+          {% endfor %}
+          # HELP homelab_reboot_pending 1 if the host is waiting for a reboot
+          # TYPE homelab_reboot_pending gauge
+          {% for h in groups['homelab'] if hostvars[h].reboot_flag is defined and hostvars[h].reboot_flag.stat is defined %}
+          homelab_reboot_pending{guest="{{ h }}"} {{ 1 if hostvars[h].reboot_flag.stat.exists else 0 }}
+          {% endfor %}
+          # HELP homelab_updates_last_check_timestamp_seconds When check-updates.yml last ran
+          # TYPE homelab_updates_last_check_timestamp_seconds gauge
+          homelab_updates_last_check_timestamp_seconds {{ lookup('pipe', 'date +%s') }}

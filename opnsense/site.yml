@@ -1,0 +1,87 @@
+# opnsense/site.yml: OPNsense as code. NOT RUN, NOT SCHEDULED.
+# The vars/ files are a map of the firewall exactly as it was on 2026-12-24 (working, do not "fix").
+# This playbook shows how that map WOULD be applied with the ansibleguy.opnsense collection.
+# Four separate guards keep it from touching the firewall:
+#   1. there is no "opnsense" host in inventory.yml
+#   2. there is no OPNsense API key anywhere
+#   3. there is no Semaphore template for it
+#   4. it stops unless you pass -e opnsense_apply=true
+# Before it is ever used: create an API key, add the host, run with --check --diff and confirm
+# it reports ZERO changes against the live firewall. Only then is the map proven accurate.
+- name: OPNsense as code (map only)
+  hosts: opnsense
+  gather_facts: false
+  vars_files:
+    - vars/system.yml
+    - vars/rules.yml
+    - vars/dhcp_dns.yml
+    - vars/services.yml
+  module_defaults:
+    group/ansibleguy.opnsense.all:
+      firewall: "{{ opnsense_host }}"
+      api_credential_file: /root/.opnsense-api.txt   # does not exist yet, on purpose
+  pre_tasks:
+    - name: Refuse to run unless asked explicitly
+      ansible.builtin.assert:
+        that: opnsense_apply | default(false) | bool
+        fail_msg: "This is a map of a working firewall. Run only with --check --diff -e opnsense_apply=true, after reading opnsense/README.md."
+
+  tasks:
+    - name: VLANs
+      ansibleguy.opnsense.interface_vlan:
+        description: "{{ item.description }}"
+        interface: "{{ item.parent }}"
+        vlan: "{{ item.tag }}"
+        device: "{{ item.device }}"
+      loop: "{{ opnsense_vlans }}"
+
+    - name: Aliases
+      ansibleguy.opnsense.alias:
+        name: "{{ item.name }}"
+        type: "{{ item.type }}"
+        content: "{{ item.content }}"
+        description: "{{ item.description }}"
+      loop: "{{ opnsense_aliases }}"
+
+    - name: Firewall rules (matched by description, kept in this order)
+      ansibleguy.opnsense.rule:
+        match_fields: [description]
+        description: "{{ item.description }}"
+        sequence: "{{ item.seq }}"
+        action: "{{ item.action }}"
+        interface: "{{ item.interface }}"
+        ip_protocol: "{{ item.ip_protocol }}"
+        protocol: "{{ item.protocol }}"
+        source_net: "{{ item.source_net }}"
+        destination_net: "{{ item.destination_net }}"
+        destination_port: "{{ item.destination_port | default(omit) }}"
+        log: "{{ item.log | default(false) }}"
+        quick: true
+      loop: "{{ opnsense_rules }}"
+      loop_control:
+        label: "{{ item.seq }} {{ item.description }}"
+
+    - name: Kea DHCP reservations
+      ansibleguy.opnsense.dhcp_reservation:
+        ip: "{{ item.ip }}"
+        mac: "{{ item.mac }}"
+        hostname: "{{ item.hostname }}"
+        description: "{{ item.description }}"
+      loop: "{{ opnsense_kea.reservations }}"
+      loop_control:
+        label: "{{ item.ip }} {{ item.hostname }}"
+
+    - name: Unbound host overrides
+      ansibleguy.opnsense.unbound_host:
+        hostname: "{{ item.hostname }}"
+        domain: "{{ item.domain }}"
+        record_type: "{{ item.type }}"
+        value: "{{ item.value }}"
+        description: "{{ item.description }}"
+      loop: "{{ opnsense_unbound.host_overrides }}"
+      loop_control:
+        label: "{{ item.hostname }}.{{ item.domain }}"
+
+    # Documented in vars/ but deliberately not managed here (change these in the web UI):
+    # interfaces/IP addresses, WAN, NAT, Kea subnets, Unbound settings and blocklists,
+    # Tailscale, Suricata, mDNS repeater, cron. Getting one of these wrong can cut off access.

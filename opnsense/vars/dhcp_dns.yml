@@ -1,0 +1,7 @@
+# Example values only.
+opnsense_kea:
+  reservations:
+    - { ip: 192.0.2.50, mac: "02:00:00:00:00:01", hostname: example-host, description: Example reservation }
+opnsense_unbound:
+  host_overrides:
+    - { hostname: app, domain: example.internal, type: A, value: 192.0.2.60, description: Example override }

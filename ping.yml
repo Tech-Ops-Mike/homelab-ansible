@@ -1,0 +1,12 @@
+# ping.yml: check that Ansible can reach and log in to every guest, and show what each one runs.
+# Run:  ansible-playbook ping.yml
+- name: Check that Ansible can reach every guest
+  hosts: homelab
+  gather_facts: true          # facts = details Ansible collects from each host (OS, kernel, uptime...)
+  tasks:
+    - name: Log in over SSH and run Python
+      ansible.builtin.ping:
+
+    - name: Show OS, kernel and uptime
+      ansible.builtin.debug:
+        msg: "{{ ansible_distribution }} {{ ansible_distribution_version }}, kernel {{ ansible_kernel }}, up {{ (ansible_uptime_seconds / 86400) | round(1) }} days"

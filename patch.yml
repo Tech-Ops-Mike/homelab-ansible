@@ -1,0 +1,95 @@
+# patch.yml: install all updates on every guest, one at a time, rebooting only when a host asks for it.
+# Dry run (changes nothing):  ansible-playbook patch.yml --check
+# Real run:                   ansible-playbook patch.yml
+# Scheduled in Semaphore: Sundays 04:00, after the 02:00-02:45 backups.
+- name: Patch homelab guests
+  hosts: homelab
+  become: true
+  gather_facts: false
+  serial: 1                   # one host at a time, so the whole lab is never down at once
+  ignore_unreachable: true    # an unreachable host is reported, the rest still get patched
+  tasks:
+    - name: Patch, then reboot if the system asks for it
+      block:
+        - name: Upgrade all packages
+          ansible.builtin.apt:
+            update_cache: true
+            upgrade: dist
+            autoremove: true
+            autoclean: true
+          register: apt_result
+
+        - name: Check whether a reboot is needed
+          ansible.builtin.stat:
+            path: /var/run/reboot-required
+          register: reboot_flag
+
+        - name: Reboot
+          ansible.builtin.reboot:
+            reboot_timeout: 900
+            msg: "Rebooting to finish updates (Ansible)"
+          when: reboot_flag.stat.exists and not ansible_check_mode
+          register: reboot_result
+
+        - name: Record the result
+          ansible.builtin.set_fact:
+            patch_status: ok
+            patch_upgraded: "{{ apt_result.stdout | default('') | regex_search('(\\d+) upgraded', '\\1') | default(['0'], true) | first | int }}"
+            patch_rebooted: "{{ reboot_result.rebooted | default(false) }}"
+
+      rescue:
+        - name: Record the failure (the play moves on to the next host)
+          ansible.builtin.set_fact:
+            patch_status: failed
+            patch_upgraded: 0
+            patch_rebooted: false
+
+- name: Report the results
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Build the summary
+      ansible.builtin.set_fact:
+        failed_count: "{% set n = namespace(c=0) %}{% for h in groups['homelab'] %}{% if hostvars[h].patch_status | default('unreachable') != 'ok' %}{% set n.c = n.c + 1 %}{% endif %}{% endfor %}{{ n.c }}"
+        summary: |
+          {% for h in groups['homelab'] %}
+          {{ h }}: {{ hostvars[h].patch_status | default('unreachable') }}, {{ hostvars[h].patch_upgraded | default(0) }} upgraded{{ ', rebooted' if hostvars[h].patch_rebooted | default(false) | bool else '' }}
+          {% endfor %}
+
+    - name: Show the summary
+      ansible.builtin.debug:
+        msg: "{{ summary.splitlines() }}"
+
+    - name: Write homelab_patch.prom for Prometheus
+      ansible.builtin.copy:
+        dest: "{{ metrics_dir }}/homelab_patch.prom"
+        mode: "0644"
+        content: |
+          # HELP homelab_patch_last_run_timestamp_seconds When patch.yml last finished
+          # TYPE homelab_patch_last_run_timestamp_seconds gauge
+          homelab_patch_last_run_timestamp_seconds {{ lookup('pipe', 'date +%s') }}
+          # HELP homelab_patch_hosts_failed Hosts that failed or were unreachable in the last run
+          # TYPE homelab_patch_hosts_failed gauge
+          homelab_patch_hosts_failed {{ failed_count }}
+          # HELP homelab_patch_packages_upgraded Packages upgraded per host in the last run
+          # TYPE homelab_patch_packages_upgraded gauge
+          {% for h in groups['homelab'] %}
+          homelab_patch_packages_upgraded{guest="{{ h }}"} {{ hostvars[h].patch_upgraded | default(0) }}
+          {% endfor %}
+          # HELP homelab_patch_rebooted 1 if the host rebooted in the last run
+          # TYPE homelab_patch_rebooted gauge
+          {% for h in groups['homelab'] %}
+          homelab_patch_rebooted{guest="{{ h }}"} {{ 1 if hostvars[h].patch_rebooted | default(false) | bool else 0 }}
+          {% endfor %}
+      when: not ansible_check_mode
+
+    - name: Send a phone notification (ntfy)
+      ansible.builtin.uri:
+        url: "{{ ntfy_url }}"
+        method: POST
+        body: "{{ summary }}"
+        headers:
+          Title: "Homelab patching {{ 'finished' if failed_count | int == 0 else 'had problems' }}"
+          Tags: "{{ 'white_check_mark' if failed_count | int == 0 else 'warning' }}"
+          Priority: "{{ '3' if failed_count | int == 0 else '4' }}"
+      when: not ansible_check_mode and (ntfy_url | default('')) | length > 0

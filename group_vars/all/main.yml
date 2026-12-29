@@ -1,0 +1,32 @@
+# Variables every play can use.
+metrics_dir: /opt/monitoring-agents/textfile   # node-exporter publishes *.prom files from here to Prometheus
+
+# Baseline (baseline.yml)
+baseline_timezone: America/Los_Angeles
+baseline_packages: [curl, ca-certificates, vim, htop, jq, unattended-upgrades]
+baseline_node_exporter: true
+
+# Certificates checked by check-certs.yml (host or host:port; 443 if no port)
+cert_targets:
+  - 192.0.2.3:8006
+  - unifi.example.internal
+  - cloud.example.internal
+  - planka.example.internal
+  - grafana.example.internal
+  - auth.example.internal
+  - semaphore.example.internal
+  - layer8mike.com
+  - blog.layer8mike.com
+
+# NetBox sync (netbox-sync.yml)
+netbox_container: netbox
+netbox_cluster: pve
+netbox_site: Tech Ops Mike
+netbox_prometheus_url: http://192.0.2.20:9090   # pve-exporter data (sizes, power state)
+# Guests Ansible does not log in to, described by hand
+netbox_static_vms:
+  - name: automation          # LXC 108; sizes come from Proxmox
+    platform: Debian 12
+    primary_ip: 192.0.2.30
+    interfaces:
+      - { device: eth0, ipv4: { address: 192.0.2.30, prefix: "24" } }
